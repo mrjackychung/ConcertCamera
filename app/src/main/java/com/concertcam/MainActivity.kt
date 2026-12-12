@@ -105,6 +105,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var thumb: ImageView
     private var pipe: Pipeline? = null
     private var pipCorner = 2          // 小窗位置 0左上 1右上 2左下 3右下
+    private var concurBad = false       // 实测发现不能同时开前后摄
     private var usePipeline = true     // 录制用合成管线(可无缝切换/小窗)；失败时退回普通录制
     private var lastVideo: Uri? = null
     private lateinit var fan: FrameLayout
@@ -832,6 +833,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun dualOk(): Boolean {
+        if (concurBad) return false
         val f = frontId ?: return false
         val b = lenses.getOrNull(lensIdx)?.openId ?: return false
         return try { cm.concurrentCameraIds.any { it.contains(b) && it.contains(f) } } catch (_: Exception) { false }
@@ -969,7 +971,8 @@ class MainActivity : Activity(), SensorEventListener {
                     rebuild()
                 }
             },
-            { nm -> runOnUiThread { mode = nm; refreshUi() } })
+            { nm -> runOnUiThread { mode = nm; refreshUi() } },
+            { runOnUiThread { concurBad = true } })
         pipe = p
         try {
             p.start(m, pipCorner, display?.rotation ?: 0)

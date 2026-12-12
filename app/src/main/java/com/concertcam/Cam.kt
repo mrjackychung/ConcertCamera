@@ -182,7 +182,12 @@ class Cam(
                 override fun onError(d: CameraDevice, e: Int) { d.close(); onErr("相机错误码 $e ($tag)") }
             }, h)
         } catch (e: Exception) {
-            onErr("打开失败($tag): ${e.message}")
+            val code = when ((e as? CameraAccessException)?.reason) {
+                CameraAccessException.MAX_CAMERAS_IN_USE -> 2
+                CameraAccessException.CAMERA_IN_USE -> 1
+                else -> -1
+            }
+            onErr(if (code > 0) "相机错误码 $code ($tag)" else "打开失败($tag): ${e.message}")
         }
     }
 
