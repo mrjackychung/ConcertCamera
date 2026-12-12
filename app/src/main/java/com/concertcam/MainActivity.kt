@@ -110,7 +110,8 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var fan: FrameLayout
     private class FanItem(val title: String, val state: () -> String,
                           val opts: () -> List<Pair<String, () -> Unit>> = { emptyList() },
-                          val act: (() -> Unit)? = null)
+                          val act: (() -> Unit)? = null,
+                          val closeAfter: Boolean = false)
     private val fanItems = mutableListOf<FanItem>()
     private val fanViews = mutableListOf<Button>()
     private val hidePanel = Runnable { expPanel.visibility = View.GONE }
@@ -348,21 +349,11 @@ class MainActivity : Activity(), SensorEventListener {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.rgb(220, 40, 40)); setStroke(dp(3), Color.WHITE) }
             setOnClickListener { toggleRec() }
         }
-        bMode = chip { cycleMode() }
+        bMode = chip {}
+        attachFan(bMode, { modeFanItems() }) { swapMain() }
         bGear = chip("⚙ 设置") {}
         // 点击=打开菜单；长按后不抬手直接滑到图标上，放手即设置；悬停在带子菜单的图标上会展开下一层
-        bGear.setOnTouchListener { v, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { v.parent.requestDisallowInterceptTouchEvent(true); ui.postDelayed(gearLong, 350) }
-                MotionEvent.ACTION_MOVE -> if (fanDragging) fanTouch(e.rawX, e.rawY, e.actionMasked)
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    ui.removeCallbacks(gearLong)
-                    if (fanDragging) fanTouch(e.rawX, e.rawY, e.actionMasked)
-                    else if (e.actionMasked == MotionEvent.ACTION_UP) { if (fan.visibility == View.VISIBLE) closeFan() else openFanAtView(bGear) }
-                }
-            }
-            true
-        }
+        attachFan(bGear, { fanItems }) { if (fan.visibility == View.VISIBLE) closeFan() else openFanAtView(bGear) }
         thumb = ImageView(this).apply {      // 刚拍的视频缩略图，点击打开相册播放
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.argb(120, 0, 0, 0)); setStroke(dp(2), Color.WHITE) }
@@ -507,6 +498,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     // ===================== 扇形菜单（点击 / 长按滑动选择 / 悬停展开下一层） =====================
+    private var curItems: List<FanItem> = emptyList()
     private val stabNames = listOf("关", "光学", "光学+电", "增强")
     private val expNames = listOf("自动", "快门优先", "手动")
     private val fanPos = mutableListOf<PointF>()
@@ -516,7 +508,7 @@ class MainActivity : Activity(), SensorEventListener {
     private var fanAx = 0f; private var fanAy = 0f
     private var fanDragging = false
     private var hoverMain = -1; private var hoverSub = -1; private var subOf = -1
-    private val dwell = Runnable { if (hoverMain >= 0 && hoverMain != subOf && fanItems[hoverMain].opts().isNotEmpty()) openSub(hoverMain) }
+    private val dwell = Runnable { if (hoverMain >= 0 && hoverMain != subOf && curItems[hoverMain].opts().isNotEmpty()) openSub(hoverMain) }
     private val gearLong = Runnable { openFanAtView(bGear); fanDragging = true }
 
     private fun o(label: String, f: () -> Unit): Pair<String, () -> Unit> = label to f
@@ -539,21 +531,46 @@ class MainActivity : Activity(), SensorEventListener {
         setPadding(0, 0, 0, 0); minWidth = 0; minHeight = 0; minimumWidth = 0; minimumHeight = 0
     }
 
-    private fun openFanAtView(v: View) {
+    /** 点按=onTap；长按后不抬手滑到图标上放手即选择（和⚙设置同一套手势） */
+    private fun attachFan(btn: Button, items: () -> List<FanItem>, onTap: () -> Unit) {
+        val longRun = Runnable { openFanAtView(btn, items()); fanDragging = true }
+        btn.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { v.parent.requestDisallowInterceptTouchEvent(true); ui.postDelayed(longRun, 350) }
+                MotionEvent.ACTION_MOVE -> if (fanDragging) fanTouch(e.rawX, e.rawY, e.actionMasked)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    ui.removeCallbacks(longRun)
+                    if (fanDragging) fanTouch(e.rawX, e.rawY, e.actionMasked)
+                    else if (e.actionMasked == MotionEvent.ACTION_UP) onTap()
+                }
+            }
+            true
+        }
+    }
+
+    /** 长按「后置/前置」按钮弹出：直接选目标画面，不用一个个切（录制时避免录进中间画面） */
+    private fun modeFanItems(): List<FanItem> =
+        listOf("后置", "前置", "后+前", "前+后").mapIndexed { n, name ->
+            FanItem(name, { if (n == mode) "当前" else if (!modeOk(n)) "不支持" else "" },
+                act = { applyMode(n) }, closeAfter = true)
+        }
+
+    private fun openFanAtView(v: View, items: List<FanItem> = fanItems) {
         val a = IntArray(2); val r = IntArray(2)
         v.getLocationInWindow(a); root.getLocationInWindow(r)
-        openFan(a[0] - r[0] + v.width / 2f, a[1] - r[1] + v.height / 2f)
+        openFan(a[0] - r[0] + v.width / 2f, a[1] - r[1] + v.height / 2f, items)
     }
 
     /** 以(ax,ay)为圆心向屏幕内侧弹出两圈半圆扇形 */
-    private fun openFan(ax: Float, ay: Float) {
+    private fun openFan(ax: Float, ay: Float, items: List<FanItem> = fanItems) {
         closeFan()
+        curItems = items
         root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         fanAx = ax; fanAy = ay
         val leftDir = ax > root.width / 2f
         val sz = dp(62)
         val rad = dp(110).toFloat()
-        val cnt = fanItems.size
+        val cnt = curItems.size
         for (i in 0 until cnt) {
             val th = Math.toRadians(90.0 + i * 180.0 / maxOf(1, cnt - 1))
             val dx = (Math.cos(th) * rad).toFloat() * (if (leftDir) 1f else -1f)
@@ -562,9 +579,9 @@ class MainActivity : Activity(), SensorEventListener {
             val cy = (ay + dy).coerceIn(sz / 2f + dp(40), root.height - sz / 2f - dp(8))
             val b = mkFanBtn(10.5f)
             b.setOnClickListener {
-                val fi = fanItems[i]
+                val fi = curItems[i]
                 if (fi.opts().isNotEmpty()) { if (subOf == i) closeSub() else openSub(i) }
-                else { fi.act?.invoke(); refreshFan() }
+                else { fi.act?.invoke(); if (fi.closeAfter) closeFan() else refreshFan() }
             }
             styleBtn(b, false, false, false)
             fan.addView(b, FrameLayout.LayoutParams(sz, sz).apply { leftMargin = (cx - sz / 2f).toInt(); topMargin = (cy - sz / 2f).toInt() })
@@ -579,7 +596,7 @@ class MainActivity : Activity(), SensorEventListener {
     /** 在某个图标外侧再弹出它的选项（下一层） */
     private fun openSub(i: Int) {
         closeSub()
-        val fi = fanItems[i]
+        val fi = curItems[i]
         val opts = fi.opts()
         if (opts.isEmpty()) { fi.act?.invoke(); refreshFan(); return }
         subOf = i
@@ -616,7 +633,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun restyleSub() {
-        val cur = if (subOf >= 0) fanItems[subOf].state() else ""
+        val cur = if (subOf >= 0) curItems[subOf].state() else ""
         for ((k, b) in subViews.withIndex()) styleBtn(b, k == hoverSub, subOpts[k].first == cur, false)
     }
 
@@ -638,7 +655,7 @@ class MainActivity : Activity(), SensorEventListener {
             if (hit == null) return                       // 空白处放手：菜单保持打开，可以再点
             if (hit.first) { subOpts[hit.second].second(); closeFan() }
             else {
-                val fi = fanItems[hit.second]
+                val fi = curItems[hit.second]
                 if (fi.opts().isNotEmpty()) openSub(hit.second) else { fi.act?.invoke(); closeFan() }
             }
             return
@@ -660,7 +677,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun refreshFan() {
         for ((i, b) in fanViews.withIndex()) {
-            val fi = fanItems[i]
+            val fi = curItems[i]
             val st = fi.state()
             b.text = if (st.isEmpty()) fi.title else fi.title + "\n" + st
         }
@@ -826,16 +843,17 @@ class MainActivity : Activity(), SensorEventListener {
         else -> frontId != null && dualOk()
     }
 
-    /** 后置 → 前置 → 后置+前置小窗 → 前置+后置小窗；录制中也能切，不会停止录制 */
-    private fun cycleMode() {
-        if (recording && pipe == null) { toast("当前为兼容录制模式，录制中不能切换"); return }
-        var n = mode
-        for (i in 1..4) { n = (n + 1) % 4; if (modeOk(n)) break }
-        if (frontId != null && !dualOk() && (mode == 1 || mode == 0)) toast("本机系统不支持前后摄同时开启，只能单独切换前置/后置")
+    /** 直接切到指定画面（录制中不会经过中间画面，也不会停止录制） */
+    private fun applyMode(n: Int) {
         if (n == mode) return
+        if (!modeOk(n)) { toast(if (frontId == null) "本机没有前置镜头" else "本机系统不支持前后摄同时开启"); return }
+        if (recording && pipe == null) { toast("当前为兼容录制模式，录制中不能切换"); return }
         mode = n
         if (recording) { pipe?.setMode(n); refreshUi() } else rebuild()
     }
+
+    /** 点一下：大小画面里「谁当主画面」互换（后置↔前置，后+前↔前+后） */
+    private fun swapMain() = applyMode(when (mode) { 0 -> 1; 1 -> 0; 2 -> 3; else -> 2 })
 
     private fun closeCams() {
         pipe?.let { p -> p.stop()?.let { setLastVideo(it) }; pipe = null }
