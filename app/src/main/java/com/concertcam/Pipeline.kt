@@ -1,0 +1,240 @@
+package com.concertcam
+
+import android.app.Activity
+import android.content.ContentValues
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 录制管线：相机 → OpenGL 合成器 → MediaRecorder(单一编码器)。
+ * 因为编码器只认合成器，所以录制中可以随意：后置↔前置 切换、开关前摄小窗、移动小窗，录制不会中断。
+ * 画面模式 mode：0 后置  1 前置  2 后置大+前置小窗  3 前置大+后置小窗
+ */
+class Pipeline(
+    private val act: Activity,
+    private val cm: CameraManager,
+    private val tv: TextureView,
+    private val backId: String,
+    private val backPhys: String?,
+    private val backNz: Float,
+    private val backSoft: Boolean,
+    private val frontId: String?,
+    private val concurrent: Boolean,          // 本机是否支持前后摄同时打开
+    private val stab: Int,
+    private val mainEx: Expo,
+    private val mainWant: Size,
+    private val camsOut: MutableList<Cam>,    // 给界面用：第一个永远是当前主画面的相机
+    private val info: (String) -> Unit,
+    private val fatal: (String) -> Unit,
+    private val modeChanged: (Int) -> Unit
+) {
+    private class Slot(val cam: Cam, val inp: GlInput, val front: Boolean)
+
+    private val ui = Handler(Looper.getMainLooper())
+    private var composer: GlComposer? = null
+    private var backSlot: Slot? = null
+    private var frontSlot: Slot? = null
+    private val zombies = mutableListOf<GlInput>()
+    private var previewSurface: Surface? = null
+    private var mr: MediaRecorder? = null
+    private var pfd: ParcelFileDescriptor? = null
+    private var uri: Uri? = null
+    private var encSurface: Surface? = null
+    private var outW = 0; private var outH = 0; private var rot = 0
+    @Volatile var started = false
+    private var stopped = false
+    private var mode = 0
+    private var corner = 2
+    private val secEx = Expo().apply { ev = 0f; spot = false; protect = false }
+
+    private fun isFrontMain(n: Int) = n == 1 || n == 3
+
+    fun start(mode0: Int, corner0: Int, rot0: Int) {
+        mode = mode0; corner = corner0; rot = rot0
+        val st = tv.surfaceTexture ?: throw IllegalStateException("预览尚未就绪")
+        val ps = Surface(st); previewSurface = ps
+        val c = GlComposer { ui.post { onApplied() } }
+        composer = c
+        c.init(ps)
+        c.previewRot = rot; c.corner = corner
+        val shortS = minOf(mainWant.width, mainWant.height); val longS = maxOf(mainWant.width, mainWant.height)
+        if (rot % 2 == 0) { outW = shortS; outH = longS } else { outW = longS; outH = shortS }
+        prepareRecorder()
+        setMode(mode)
+    }
+
+    private fun prepareRecorder() {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val v = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "Concert_$ts.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ConcertCam")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        uri = act.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v)!!
+        pfd = act.contentResolver.openFileDescriptor(uri!!, "rw")
+        val r = MediaRecorder(act)
+        r.setAudioSource(MediaRecorder.AudioSource.MIC)
+        r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        r.setOutputFile(pfd!!.fileDescriptor)
+        val shortS = minOf(outW, outH)
+        r.setVideoEncodingBitRate(if (shortS >= 2160) 50_000_000 else if (shortS >= 1080) 24_000_000 else 10_000_000)
+        r.setVideoFrameRate(30)
+        r.setVideoSize(outW, outH)
+        r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+        r.setAudioEncodingBitRate(192_000)
+        r.setAudioSamplingRate(48_000)
+        r.prepare()
+        encSurface = r.surface       // 必须在 start() 之前取
+        mr = r
+    }
+
+    private fun wantFor(isMain: Boolean, dual: Boolean): Size =
+        if (!isMain) Size(1280, 720) else if (dual && mainWant.width > 1920) Size(1920, 1080) else mainWant
+
+    private fun openSlot(front: Boolean, isMain: Boolean, dual: Boolean): Slot? {
+        val id = if (front) (frontId ?: return null) else backId
+        val phys = if (front || dual) null else backPhys
+        val nz = if (front || dual) 1f else backNz
+        val soft = if (front) false else if (dual) true else backSoft
+        val w = wantFor(isMain, dual)
+        val ch = cm.getCameraCharacteristics(id)
+        val sz = Cam.pickSize(ch, w)
+        val sensor = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val swap = sensor % 180 == 90                      // 传感器缓冲是横向的：自然竖屏下宽高互换
+        val rt = ch.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        val inp = composer!!.addInput(sz.width, sz.height, if (swap) sz.height else sz.width, if (swap) sz.width else sz.height, rt)
+        val cam = Cam(act, cm, tv, id, phys, w, false, if (front) "front" else "back", nz, soft, stab,
+            if (isMain) mainEx else secEx,
+            { msg -> info(msg) },
+            { msg -> ui.post { camError(front, msg) } },
+            sink = inp.surface)
+        cam.start(false)
+        return Slot(cam, inp, front)
+    }
+
+    /** 切换画面模式（录制中随时可调用，不会中断录制） */
+    fun setMode(n: Int) {
+        if (stopped) return
+        mode = n
+        val mf = isFrontMain(n); val pip = n >= 2
+        val needBack = !mf || pip; val needFront = mf || pip
+        var closedOne = false
+        if (!concurrent && needBack != needFront) {      // 本机不能同时开两颗：先关旧的再开新的，画面会短暂定格，但录制不中断
+            if (needBack) { frontSlot?.let { closeSlot(it); closedOne = true }; frontSlot = null }
+            else { backSlot?.let { closeSlot(it); closedOne = true }; backSlot = null }
+        }
+        if (closedOne) ui.postDelayed({ if (!stopped) openMissing() }, 400)   // 等旧相机完全释放
+        else openMissing()
+    }
+
+    private fun openMissing() {
+        val n = mode
+        val mf = isFrontMain(n); val pip = n >= 2
+        val needBack = !mf || pip; val needFront = mf || pip
+        val dual = n >= 2
+        if (needBack && backSlot == null) backSlot = openSlot(false, !mf, dual)
+        if (needFront && frontSlot == null) frontSlot = openSlot(true, mf, dual)
+        applyLayout()
+        modeChanged(mode)
+    }
+
+    private fun applyLayout() {
+        val mf = isFrontMain(mode)
+        val mainSlot = if (mf) frontSlot else backSlot
+        val pipSlot = if (mode >= 2) (if (mf) backSlot else frontSlot) else null
+        mainSlot?.cam?.setExpo(mainEx); pipSlot?.cam?.setExpo(secEx)
+        camsOut.clear()
+        mainSlot?.let { camsOut += it.cam }
+        pipSlot?.let { camsOut += it.cam }
+        composer?.setLayout(mainSlot?.inp, pipSlot?.inp, corner)
+    }
+
+    fun setCorner(c: Int) { corner = c; composer?.corner = c; applyLayout() }
+    fun setPreviewRot(r: Int) { composer?.previewRot = r }
+
+    private fun closeSlot(s: Slot) {
+        camsOut.remove(s.cam)
+        try { s.cam.close() } catch (_: Exception) {}
+        zombies += s.inp
+    }
+
+    /** 合成器报告“画面已切换”：第一次=可以开始录制；之后=关闭不再需要的相机 */
+    private fun onApplied() {
+        val c = composer ?: return
+        if (stopped) return
+        if (!started) {
+            started = true
+            try { mr!!.start(); c.setEncoder(encSurface, outW, outH, rot) }
+            catch (e: Exception) { fatal("录制启动失败: ${e.message}"); return }
+        }
+        val mf = isFrontMain(mode); val pip = mode >= 2
+        val needBack = !mf || pip; val needFront = mf || pip
+        backSlot?.let { if (!needBack && c.curMain !== it.inp && c.curPip !== it.inp) { closeSlot(it); backSlot = null } }
+        frontSlot?.let { if (!needFront && c.curMain !== it.inp && c.curPip !== it.inp) { closeSlot(it); frontSlot = null } }
+        val iter = zombies.iterator()
+        while (iter.hasNext()) {
+            val z = iter.next()
+            if (z !== c.curMain && z !== c.curPip) { ui.postDelayed({ composer?.removeInput(z) }, 400); iter.remove() }
+        }
+    }
+
+    private fun camError(front: Boolean, msg: String) {
+        if (stopped) return
+        if (backSlot != null && frontSlot != null) {      // 两颗里有一颗出问题：丢掉它，回到另一颗，录制继续
+            info("$msg（已恢复原画面，录制继续）")
+            if (front) { frontSlot?.let { closeSlot(it) }; frontSlot = null; mode = 0 }
+            else { backSlot?.let { closeSlot(it) }; backSlot = null; mode = 1 }
+            applyLayout()
+            modeChanged(mode)
+        } else fatal(msg)
+    }
+
+    /** 停止录制并保存；返回视频的 Uri */
+    fun stop(): Uri? {
+        if (stopped) return null
+        stopped = true
+        ui.removeCallbacksAndMessages(null)
+        try { composer?.setEncoder(null, 0, 0, 0) } catch (_: Exception) {}
+        mr?.let {
+            if (started) { try { it.stop() } catch (_: Exception) {} }
+            try { it.release() } catch (_: Exception) {}
+        }
+        mr = null
+        try { pfd?.close() } catch (_: Exception) {}
+        pfd = null
+        var saved: Uri? = null
+        uri?.let {
+            try {
+                if (started) {
+                    act.contentResolver.update(it, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+                    saved = it
+                } else act.contentResolver.delete(it, null, null)
+            } catch (_: Exception) {}
+        }
+        uri = null
+        for (s in listOfNotNull(backSlot, frontSlot)) { camsOut.remove(s.cam); try { s.cam.close() } catch (_: Exception) {} }
+        backSlot = null; frontSlot = null
+        try { composer?.release() } catch (_: Exception) {}
+        composer = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
+        return saved
+    }
+}

@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.PointF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -102,6 +103,9 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var bMode: Button
     private lateinit var bGear: Button
     private lateinit var thumb: ImageView
+    private var pipe: Pipeline? = null
+    private var pipCorner = 2          // 小窗位置 0左上 1右上 2左下 3右下
+    private var usePipeline = true     // 录制用合成管线(可无缝切换/小窗)；失败时退回普通录制
     private var lastVideo: Uri? = null
     private lateinit var fan: FrameLayout
     private class FanItem(val title: String, val state: () -> String,
@@ -391,6 +395,8 @@ class MainActivity : Activity(), SensorEventListener {
         fanItems += FanItem("防抖", { stabNames[stab.coerceIn(0, 3)] },
             { (curChars()?.let { Cam.stabModes(it) } ?: listOf(0)).map { m -> o(stabNames[m]) { setStab(m) } } })
         fanItems += FanItem("曝光", { expNames[ex.mode] }, act = { togglePanel() })
+        fanItems += FanItem("小窗", { listOf("左上", "右上", "左下", "右下")[pipCorner] },
+            { listOf("左上", "右上", "左下", "右下").mapIndexed { i, n -> o(n) { setPipCorner(i) } } })
         fanItems += FanItem("AF/AE锁", { if (cams.firstOrNull()?.locked == true) "锁定" else if (auto) "自动" else "关" },
             { listOf(
                 o("自动") { auto = true; cams.firstOrNull()?.setLock(false); resetGyro() },
@@ -413,6 +419,10 @@ class MainActivity : Activity(), SensorEventListener {
             override fun onLongPress(e: MotionEvent) { openFan(e.x, e.y); fanDragging = true }
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (mode >= 2) {          // 点小窗：换一个角落
+                    val b = pipBox()
+                    if (e.x in b[0]..(b[0] + b[2]) && e.y in b[1]..(b[1] + b[3])) { cyclePipCorner(); return true }
+                }
                 val u = (e.x - mainTv.x) / mainTv.width
                 val v = (e.y - mainTv.y) / mainTv.height
                 if (u in 0f..1f && v in 0f..1f) {
@@ -453,16 +463,37 @@ class MainActivity : Activity(), SensorEventListener {
         if (tw != lw || th != lh || portrait != lPortrait) {
             lw = tw; lh = th; lPortrait = portrait
             mainTv.layoutParams = FrameLayout.LayoutParams(tw, th, Gravity.CENTER)
-            (pipTv.layoutParams as FrameLayout.LayoutParams).apply {
-                width = if (portrait) dp(90) else dp(200); height = if (portrait) dp(160) else dp(113)
-                pipTv.layoutParams = this
-            }
         }
+        applyPipLayout()
         ui.postDelayed({ cams.forEach { it.applyTransform() } }, 150)
     }
 
+    /** 小窗在根视图里的位置和大小（与录像里画中画一致：竖屏宽占30%、9:16） */
+    private fun pipBox(): FloatArray {
+        val tw = lw.toFloat(); val th = lh.toFloat()
+        val portrait = lPortrait != false
+        val pw = (if (portrait) 0.30f else 0.24f) * tw
+        val ph = if (portrait) pw * 16f / 9f else pw * 9f / 16f
+        val mg = 0.04f * minOf(tw, th)
+        val mx = (root.width - tw) / 2f; val my = (root.height - th) / 2f
+        val x = if (pipCorner == 1 || pipCorner == 3) mx + tw - mg - pw else mx + mg
+        val y = if (pipCorner == 0 || pipCorner == 1) my + mg else my + th - mg - ph
+        return floatArrayOf(x, y, pw, ph)
+    }
+
+    private fun applyPipLayout() {
+        if (lw == 0) return
+        val b = pipBox()
+        pipTv.layoutParams = FrameLayout.LayoutParams(b[2].toInt(), b[3].toInt(), Gravity.TOP or Gravity.START)
+        pipTv.translationX = b[0]; pipTv.translationY = b[1]
+    }
+
+    private fun setPipCorner(c: Int) { pipCorner = c; pipe?.setCorner(c); applyPipLayout() }
+    private fun cyclePipCorner() = setPipCorner((pipCorner + 1) % 4)
+
     override fun onConfigurationChanged(c: Configuration) {
         super.onConfigurationChanged(c)
+        pipe?.setPreviewRot(display?.rotation ?: 0)
         root.post { layoutMain() }
         ui.postDelayed({ cams.forEach { it.applyTransform() } }, 300)
     }
@@ -471,7 +502,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun refreshUi() {
         bRec.text = if (recording) "■" else "●"
-        bMode.text = listOf("后置", "前置", "前后同录")[mode]
+        bMode.text = listOf("后置", "前置", "后+前", "前+后")[mode.coerceIn(0, 3)]
         if (fan.visibility == View.VISIBLE) refreshFan()
     }
 
@@ -653,7 +684,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     private fun curChars(): CameraCharacteristics? {
-        val id = if (mode == 1) frontId else lenses.getOrNull(lensIdx)?.openId
+        val id = if (mode == 1 || mode == 3) frontId else lenses.getOrNull(lensIdx)?.openId
         return id?.let { chars(it) }
     }
 
@@ -771,7 +802,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun setLens(i: Int) {
         if (recording) { toast("请先停止录制"); return }
         lensIdx = i
-        if (mode == 1) mode = 0
+        if (mode == 1 || mode == 3) mode = 0
         rebuild()
     }
 
@@ -789,16 +820,25 @@ class MainActivity : Activity(), SensorEventListener {
         return try { cm.concurrentCameraIds.any { it.contains(b) && it.contains(f) } } catch (_: Exception) { false }
     }
 
+    private fun modeOk(n: Int) = when (n) {
+        0 -> true
+        1 -> frontId != null
+        else -> frontId != null && dualOk()
+    }
+
+    /** 后置 → 前置 → 后置+前置小窗 → 前置+后置小窗；录制中也能切，不会停止录制 */
     private fun cycleMode() {
-        if (recording) { toast("请先停止录制"); return }
-        var n = (mode + 1) % 3
-        if (n == 1 && frontId == null) n = 2
-        if (n == 2 && !dualOk()) { toast("本机系统不支持前后摄同时开启"); n = 0 }
+        if (recording && pipe == null) { toast("当前为兼容录制模式，录制中不能切换"); return }
+        var n = mode
+        for (i in 1..4) { n = (n + 1) % 4; if (modeOk(n)) break }
+        if (frontId != null && !dualOk() && (mode == 1 || mode == 0)) toast("本机系统不支持前后摄同时开启，只能单独切换前置/后置")
+        if (n == mode) return
         mode = n
-        rebuild()
+        if (recording) { pipe?.setMode(n); refreshUi() } else rebuild()
     }
 
     private fun closeCams() {
+        pipe?.let { p -> p.stop()?.let { setLastVideo(it) }; pipe = null }
         cams.forEach { it.close() }
         cams.mapNotNull { it.savedUri }.firstOrNull()?.let { setLastVideo(it) }
         cams.clear()
@@ -866,7 +906,7 @@ class MainActivity : Activity(), SensorEventListener {
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun want() = when {
-        mode == 2 -> Size(1280, 720)
+        mode >= 2 -> Size(1280, 720)
         res4k -> Size(3840, 2160)
         else -> Size(1920, 1080)
     }
@@ -874,7 +914,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun rebuild() {
         ui.removeCallbacks(startRunnable)
         closeCams()
-        pipTv.visibility = if (mode == 2) View.VISIBLE else View.GONE
+        pipTv.visibility = if (mode >= 2 && !recording) View.VISIBLE else View.GONE
         resetGyro()
         refreshUi()
         ui.postDelayed(startRunnable, 500)
@@ -888,18 +928,61 @@ class MainActivity : Activity(), SensorEventListener {
                 runOnUiThread { if (recording) { recording = false; rebuild() } }
             })
 
+    /** 录制：相机→合成器→编码器。出任何问题就退回普通录制，保证能录 */
+    private fun startPipeline() {
+        val l = lenses.getOrNull(lensIdx)
+        if (l == null) { toast("没有可用的后置镜头"); recording = false; refreshUi(); return }
+        var m = mode
+        if ((m == 1 || m >= 2) && frontId == null) m = 0
+        val conc = dualOk()
+        if (m >= 2 && !conc) m = 0
+        mode = m
+        val w = if (res4k && m < 2) Size(3840, 2160) else Size(1920, 1080)
+        mainTv.setTransform(Matrix())          // 合成器自己处理方向，TextureView不再额外变换
+        pipTv.visibility = View.GONE
+        val p = Pipeline(this, cm, mainTv, l.openId, l.phys, l.nz, l.soft, frontId, conc, stab, ex, w, cams,
+            { msg -> lastErr = msg; toast(msg) },
+            { msg ->
+                lastErr = msg
+                runOnUiThread {
+                    val ever = pipe?.started == true
+                    if (!ever) { usePipeline = false; toast("无缝录制不可用，已改用普通录制：$msg") }
+                    else { toast(msg); recording = false }
+                    rebuild()
+                }
+            },
+            { nm -> runOnUiThread { mode = nm; refreshUi() } })
+        pipe = p
+        try {
+            p.start(m, pipCorner, display?.rotation ?: 0)
+        } catch (e: Exception) {
+            usePipeline = false
+            toast("无缝录制不可用，已改用普通录制：${e.message}")
+            try { p.stop() } catch (_: Exception) {}
+            pipe = null; cams.clear()
+            rebuild()
+        }
+    }
+
     private fun startAll() {
         if (!granted()) return
         try {
             val l = lenses.getOrNull(lensIdx)
             curChars()?.let { val m = Cam.stabModes(it); if (stab !in m) stab = if (1 in m) 1 else 0 }
             buildPresets()
+            if (recording && usePipeline) { startPipeline(); refreshSliders(); return }
+            applyPipLayout()
             when (mode) {
                 0 -> if (l != null) cams += mk(mainTv, l.openId, l.phys, l.nz, l.soft, true, "back", ex)
                 1 -> cams += mk(mainTv, frontId!!, null, 1f, false, true, "front", ex)
-                else -> {
+                2 -> {
                     cams += mk(mainTv, l!!.openId, null, 1f, true, true, "back", ex)
                     cams += mk(pipTv, frontId!!, null, 1f, false, false, "front",
+                        Expo().apply { ev = 0f; spot = false; protect = false })
+                }
+                else -> {   // 3：前置大画面 + 后置小窗
+                    cams += mk(mainTv, frontId!!, null, 1f, false, true, "front", ex)
+                    cams += mk(pipTv, l!!.openId, null, 1f, true, false, "back",
                         Expo().apply { ev = 0f; spot = false; protect = false })
                 }
             }
@@ -948,10 +1031,11 @@ class MainActivity : Activity(), SensorEventListener {
         else {
             val key = cam.activeId ?: lenses.getOrNull(lensIdx)?.let { it.phys ?: it.openId }
             val info = key?.let { lensInfo[it] }
-            val name = if (mode == 1) "前置" else info?.first ?: "镜头"
-            val r = if (mode == 1) 1f else info?.second ?: 1f
+            val frontMain = mode == 1 || mode == 3
+            val name = if (frontMain) "前置" else info?.first ?: "镜头"
+            val r = if (frontMain) 1f else info?.second ?: 1f
             val z = cam.zoom
-            lensBadge.text = name + " " + fmtX(r) + if (z >= r * 1.1f && mode != 1) "  ➜  " + fmtX(z) else ""
+            lensBadge.text = name + " " + fmtX(r) + if (z >= r * 1.1f && !frontMain) "  ➜  " + fmtX(z) else ""
             lensBadge.setTextColor(when (name) {
                 "超广角" -> Color.rgb(110, 200, 255)
                 "长焦" -> Color.rgb(255, 180, 80)

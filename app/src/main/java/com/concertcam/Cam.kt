@@ -56,11 +56,18 @@ class Cam(
     nativeZoom: Float,
     private var soft: Boolean,
     private val stab: Int,
-    private val ex: Expo,
+    private var ex: Expo,
     private val onInfo: (String) -> Unit,
-    private val onErr: (String) -> Unit
+    private val onErr: (String) -> Unit,
+    private val sink: Surface? = null     // 非空：画面输出到合成器(不直接接预览/录像)
 ) {
     companion object {
+        fun pickSize(c: CameraCharacteristics, want: Size): Size =
+            c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+                .getOutputSizes(MediaRecorder::class.java)
+                .filter { it.width * 9 == it.height * 16 && it.width <= want.width }
+                .maxByOrNull { it.width } ?: want
+
         fun evStep(c: CameraCharacteristics): Float =
             c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.33f
 
@@ -105,10 +112,10 @@ class Cam(
     private var lockedId: String? = null
     private var lastAdj = 0L
 
-    val size: Size = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        .getOutputSizes(MediaRecorder::class.java)
-        .filter { it.width * 9 == it.height * 16 && it.width <= want.width }
-        .maxByOrNull { it.width } ?: want
+    val size: Size = pickSize(chars, want)
+
+    /** 换一套曝光设置（前后摄互换主/副画面时用） */
+    fun setExpo(e: Expo) { ex = e; applyExposure() }
 
     private val evStepV = evStep(chars)
     val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -147,7 +154,7 @@ class Cam(
     }
 
     fun start(recording: Boolean) {
-        if (!tv.isAvailable) {
+        if (sink == null && !tv.isAvailable) {
             tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, hh: Int) {
                     tv.surfaceTextureListener = null
@@ -181,6 +188,7 @@ class Cam(
 
     /** 修正 TextureView 的旋转/拉伸（横屏必须做） */
     fun applyTransform() {
+        if (sink != null) return
         act.runOnUiThread {
             val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
             if (vw == 0f || vh == 0f) return@runOnUiThread
@@ -204,14 +212,18 @@ class Cam(
 
     private fun makeSession(recording: Boolean) {
         try {
-            surf?.release()
-            val st = tv.surfaceTexture!!
-            st.setDefaultBufferSize(size.width, size.height)
-            applyTransform()
-            val ps = Surface(st)
-            surf = ps
-            val list = mutableListOf(ps)
-            if (recording) { prepareRecorder(); list += mr!!.surface }
+            val list = mutableListOf<Surface>()
+            if (sink != null) list += sink
+            else {
+                surf?.release()
+                val st = tv.surfaceTexture!!
+                st.setDefaultBufferSize(size.width, size.height)
+                applyTransform()
+                val ps = Surface(st)
+                surf = ps
+                list += ps
+                if (recording) { prepareRecorder(); list += mr!!.surface }
+            }
 
             val b = dev!!.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             list.forEach { b.addTarget(it) }
