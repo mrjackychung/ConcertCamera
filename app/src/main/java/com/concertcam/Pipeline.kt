@@ -61,13 +61,17 @@ class Pipeline(
     private var prevMode = 0
     private var concur = concurrent         // 实测不能同时开两颗时会改成 false
     private var failCount = 0
+    private var standby = false            // 前后摄一直同时开着：切换/小窗只是换布局，真正无缝
+    private var holdCount = 0
+    private var lastMainFront: Boolean? = null
     private var corner = 2
     private val secEx = Expo().apply { ev = 0f; spot = false; protect = false }
 
     private fun isFrontMain(n: Int) = n == 1 || n == 3
 
-    fun start(mode0: Int, corner0: Int, rot0: Int) {
+    fun start(mode0: Int, corner0: Int, rot0: Int, standby0: Boolean) {
         mode = mode0; corner = corner0; rot = rot0
+        standby = standby0 && frontId != null && concur
         val st = tv.surfaceTexture ?: throw IllegalStateException("预览尚未就绪")
         // 预览缓冲必须与 TextureView 同比例，否则会被拉伸（之前残留的是相机的横向 1920x1080）
         val pw = minOf(tv.width, 1080).coerceAtLeast(2)
@@ -115,7 +119,7 @@ class Pipeline(
     private fun wantFor(isMain: Boolean, dual: Boolean): Size =
         if (!isMain) Size(1280, 720) else if (dual && mainWant.width > 1920) Size(1920, 1080) else mainWant
 
-    private fun openSlot(front: Boolean, isMain: Boolean, dual: Boolean): Slot? {
+    private fun openSlot(front: Boolean, isMain: Boolean, dual: Boolean, hold: Boolean = false): Slot? {
         val id = if (front) (frontId ?: return null) else backId
         val phys = if (front || dual) null else backPhys
         val nz = if (front || dual) 1f else backNz
@@ -133,17 +137,29 @@ class Pipeline(
             { msg -> info(msg) },
             { msg -> ui.post { camError(front, msg) } },
             sink = inp.surface)
+        cam.hold = hold
+        if (hold) cam.onOpened = { ui.post { slotOpened() } }
         cam.start(false)
         return Slot(cam, inp, front)
     }
+
+    private fun needs(n: Int): Pair<Boolean, Boolean> {
+        val mf = isFrontMain(n); val pip = n >= 2
+        return Pair(standby || !mf || pip, standby || mf || pip)     // (需要后置, 需要前置)
+    }
+
+    private fun slotOpened() {
+        if (holdCount > 0 && --holdCount == 0) startHeld()
+    }
+
+    private fun startHeld() { for (sl in listOfNotNull(backSlot, frontSlot)) sl.cam.beginSession() }
 
     /** 切换画面模式（录制中随时可调用，不会中断录制） */
     fun setMode(n: Int) {
         if (stopped) return
         if (n != mode) prevMode = mode
         mode = n
-        val mf = isFrontMain(n); val pip = n >= 2
-        val needBack = !mf || pip; val needFront = mf || pip
+        val (needBack, needFront) = needs(n)
         var closedOne = false
         if (!concur && needBack != needFront) {      // 本机不能同时开两颗：先关旧的再开新的，画面会短暂定格，但录制不中断
             if (needBack) { frontSlot?.let { closeSlot(it); closedOne = true }; frontSlot = null }
@@ -155,11 +171,14 @@ class Pipeline(
 
     private fun openMissing() {
         val n = mode
-        val mf = isFrontMain(n); val pip = n >= 2
-        val needBack = !mf || pip; val needFront = mf || pip
-        val dual = n >= 2
-        if (needBack && backSlot == null) backSlot = openSlot(false, !mf, dual)
-        if (needFront && frontSlot == null) frontSlot = openSlot(true, mf, dual)
+        val mf = isFrontMain(n)
+        val (needBack, needFront) = needs(n)
+        val dual = standby || n >= 2
+        // 前后摄第一次一起打开：先都打开设备，再同时建立会话（有的机型必须这样才允许两颗同时工作）
+        val both = needBack && needFront && backSlot == null && frontSlot == null
+        if (both) holdCount = 2
+        if (needBack && backSlot == null) backSlot = openSlot(false, !mf, dual, both)
+        if (needFront && frontSlot == null) frontSlot = openSlot(true, mf, dual, both)
         applyLayout()
         modeChanged(mode)
     }
@@ -168,6 +187,10 @@ class Pipeline(
         val mf = isFrontMain(mode)
         val mainSlot = if (mf) frontSlot else backSlot
         val pipSlot = if (mode >= 2) (if (mf) backSlot else frontSlot) else null
+        if (mainSlot != null) {
+            if (lastMainFront != null && lastMainFront != mf) { mainEx.mode = 0; mainEx.off = 0f }   // 换了相机，手动曝光值不再适用
+            lastMainFront = mf
+        }
         mainSlot?.cam?.setExpo(mainEx); pipSlot?.cam?.setExpo(secEx)
         camsOut.clear()
         mainSlot?.let { camsOut += it.cam }
@@ -193,8 +216,7 @@ class Pipeline(
             try { mr!!.start(); c.setEncoder(encSurface, outW, outH, rot) }
             catch (e: Exception) { fatal("录制启动失败: ${e.message}"); return }
         }
-        val mf = isFrontMain(mode); val pip = mode >= 2
-        val needBack = !mf || pip; val needFront = mf || pip
+        val (needBack, needFront) = needs(mode)
         backSlot?.let { if (!needBack && c.curMain !== it.inp && c.curPip !== it.inp) { closeSlot(it); backSlot = null } }
         frontSlot?.let { if (!needFront && c.curMain !== it.inp && c.curPip !== it.inp) { closeSlot(it); frontSlot = null } }
         failCount = 0
@@ -211,10 +233,11 @@ class Pipeline(
         val both = backSlot != null && frontSlot != null
         if (both && (code == 1 || code == 2) && concur) {
             // 本机其实不允许同时打开前后摄：改成“先关旧的、再开新的”，画面会定格一小会儿，但录制不中断
-            concur = false
+            concur = false; standby = false; holdCount = 0
             noConcurrent()
             if (front) { frontSlot?.let { closeSlot(it) }; frontSlot = null }
             else { backSlot?.let { closeSlot(it) }; backSlot = null }
+            startHeld()
             if (mode >= 2) {          // 小窗必须同时开两颗，做不到：退回单画面
                 mode = if (isFrontMain(mode)) 1 else 0
                 info("本机不支持前后摄同时开启，无法使用小窗，已改为单画面")
@@ -226,6 +249,7 @@ class Pipeline(
             info("$msg（已恢复原画面，录制继续）")
             if (front) { frontSlot?.let { closeSlot(it) }; frontSlot = null; mode = 0 }
             else { backSlot?.let { closeSlot(it) }; backSlot = null; mode = 1 }
+            holdCount = 0; startHeld()
             applyLayout()
             modeChanged(mode)
         } else if (started && failCount++ < 2 && prevMode != mode) {   // 只剩新相机且打不开：重新打开原来的，录制继续

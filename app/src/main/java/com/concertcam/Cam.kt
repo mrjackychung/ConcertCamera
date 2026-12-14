@@ -126,6 +126,10 @@ class Cam(
     private var afRect: MeteringRectangle? = null
     private var aeRect: MeteringRectangle? = null
     @Volatile var running = false
+    @Volatile var hold = false                 // true：相机打开后先不建立会话，等 beginSession()（用于前后摄一起打开）
+    @Volatile private var opened = false
+    private var pendingRec = false
+    var onOpened: (() -> Unit)? = null
     @Volatile var savedUri: Uri? = null      // 录像结束后保存的视频
     private var hardExp: Pair<Int, Long>? = null   // 锁定时冻结的 ISO/快门
     @Volatile var resIso: Int? = null
@@ -169,6 +173,12 @@ class Cam(
         openCam(recording)
     }
 
+    /** 配合 hold=true：设备已打开则立刻建立会话；还没打开则打开后自动建立 */
+    fun beginSession() {
+        hold = false
+        if (opened && ses == null && !closed) makeSession(pendingRec)
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCam(recording: Boolean) {
         try {
@@ -176,7 +186,9 @@ class Cam(
                 override fun onOpened(d: CameraDevice) {
                     if (closed) { d.close(); return }
                     dev = d
-                    makeSession(recording)
+                    opened = true
+                    onOpened?.invoke()
+                    if (hold) pendingRec = recording else makeSession(recording)
                 }
                 override fun onDisconnected(d: CameraDevice) { d.close() }
                 override fun onError(d: CameraDevice, e: Int) { d.close(); onErr("相机错误码 $e ($tag)") }

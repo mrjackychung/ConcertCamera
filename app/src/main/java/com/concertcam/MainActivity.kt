@@ -975,7 +975,8 @@ class MainActivity : Activity(), SensorEventListener {
             { runOnUiThread { concurBad = true } })
         pipe = p
         try {
-            p.start(m, pipCorner, display?.rotation ?: 0)
+            if (res4k && frontId != null) toast("4K 录制时切换前后镜头会短暂定格；用 1080p 可以无缝切换")
+            p.start(m, pipCorner, display?.rotation ?: 0, conc && !res4k && frontId != null)
         } catch (e: Exception) {
             usePipeline = false
             toast("无缝录制不可用，已改用普通录制：${e.message}")
